@@ -8,6 +8,10 @@
   python trainer_app.py train --dataset mnist --model cnn --epochs 5 [--device all]
   python trainer_app.py train --dataset C:/мои_картинки --size 32 --model cnn
   python trainer_app.py predict models/mnist_cnn.npz картинка.png
+
+Обучение по сети (несколько компьютеров):
+  python trainer_app.py server --dataset mnist --workers 5      на главном ПК
+  python trainer_app.py worker --server 192.168.1.10            на остальных ПК
 """
 import argparse
 import sys
@@ -20,6 +24,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from oldgpu import backend as B  # noqa: E402
+from oldgpu import net  # noqa: E402
 from oldgpu.data import BUILTIN, load_builtin, load_folder, load_for_predict  # noqa: E402
 from oldgpu.nn import build_model, load_model  # noqa: E402
 from oldgpu.selftest import check_backend  # noqa: E402
@@ -109,14 +114,32 @@ def _load_data(name, size, gray):
     return data, Path(name).name or "custom"
 
 
-def cmd_train(args):
+def _prepare_training(args):
     data, tag = _load_data(args.dataset, args.size, args.gray)
     cfg = {"arch": args.model, "input": data["input"], "classes": len(data["classes"])}
     MODELS_DIR.mkdir(exist_ok=True)
     out = args.out or str(MODELS_DIR / f"{tag}_{args.model}.npz")
+    return data, cfg, out
+
+
+def cmd_train(args):
+    data, cfg, out = _prepare_training(args)
     backends = B.get_backends(args.device)
-    train(cfg, data, backends, epochs=args.epochs, batch=args.batch, micro=args.micro,
-          opt_name=args.opt, lr=args.lr, out_path=out, seed=args.seed)
+    train(cfg, data, backends, epochs=args.epochs, batch=args.batch or 64,
+          micro=args.micro, opt_name=args.opt, lr=args.lr, out_path=out, seed=args.seed)
+
+
+def cmd_server(args):
+    data, cfg, out = _prepare_training(args)
+    backends = [] if args.device.lower() == "none" else B.get_backends(args.device)
+    net.serve(cfg, data, backends, epochs=args.epochs, batch=args.batch or 256,
+              micro=args.micro or 64, opt_name=args.opt, lr=args.lr, out_path=out,
+              seed=args.seed, port=args.port, key=args.key, wait_for=args.workers,
+              bind=args.bind)
+
+
+def cmd_worker(args):
+    net.run_worker(args.server, B.get_backends(args.device), port=args.port, key=args.key)
 
 
 def cmd_predict(args):
@@ -141,21 +164,36 @@ def build_parser():
                     ("bench", "тест скорости")):
         s = sub.add_parser(name, help=h)
         s.add_argument("--device", default="all")
-    t = sub.add_parser("train", help="обучение")
-    t.add_argument("--dataset", default="mnist",
-                   help="mnist, fashion или путь к папке с подпапками-классами")
-    t.add_argument("--model", choices=["mlp", "cnn"], default="cnn")
-    t.add_argument("--epochs", type=int, default=5)
-    t.add_argument("--batch", type=int, default=64, help="размер батча")
-    t.add_argument("--micro", type=int, default=None,
-                   help="микро-батч (меньше = меньше видеопамяти); подбирается сам при нехватке")
-    t.add_argument("--opt", choices=["adam", "sgd"], default="adam")
-    t.add_argument("--lr", type=float, default=None, help="скорость обучения")
+    t = sub.add_parser("train", help="обучение на этом компьютере")
+    sv = sub.add_parser("server", help="обучение по сети: главный компьютер")
+    for q, batch_help in ((t, "размер батча (по умолчанию 64)"),
+                          (sv, "размер батча (по умолчанию 256: реже обмен по сети)")):
+        q.add_argument("--dataset", default="mnist",
+                       help="mnist, fashion или путь к папке с подпапками-классами")
+        q.add_argument("--model", choices=["mlp", "cnn"], default="cnn")
+        q.add_argument("--epochs", type=int, default=5)
+        q.add_argument("--batch", type=int, default=None, help=batch_help)
+        q.add_argument("--micro", type=int, default=None,
+                       help="микро-батч (меньше = меньше видеопамяти); подбирается сам при нехватке")
+        q.add_argument("--opt", choices=["adam", "sgd"], default="adam")
+        q.add_argument("--lr", type=float, default=None, help="скорость обучения")
+        q.add_argument("--size", type=int, default=32, help="размер своих картинок")
+        q.add_argument("--gray", action="store_true", help="свои картинки в оттенках серого")
+        q.add_argument("--out", default=None, help="куда сохранить модель")
+        q.add_argument("--seed", type=int, default=0)
     t.add_argument("--device", default="auto", help="auto, cpu, all или номера через запятую: 0,1,2")
-    t.add_argument("--size", type=int, default=32, help="размер своих картинок")
-    t.add_argument("--gray", action="store_true", help="свои картинки в оттенках серого")
-    t.add_argument("--out", default=None, help="куда сохранить модель")
-    t.add_argument("--seed", type=int, default=0)
+    sv.add_argument("--device", default="all",
+                    help="видеокарты главного ПК: all, auto, cpu, номера или none (не считать)")
+    sv.add_argument("--workers", type=int, default=1,
+                    help="сколько рабочих компьютеров дождаться перед стартом")
+    sv.add_argument("--port", type=int, default=net.DEFAULT_PORT)
+    sv.add_argument("--key", default="", help="пароль, который должны указать рабочие")
+    sv.add_argument("--bind", default="0.0.0.0", help="сетевой адрес для приёма подключений")
+    w = sub.add_parser("worker", help="обучение по сети: рабочий компьютер")
+    w.add_argument("--server", required=True, help="IP-адрес главного компьютера")
+    w.add_argument("--port", type=int, default=net.DEFAULT_PORT)
+    w.add_argument("--key", default="", help="пароль, если он задан на сервере")
+    w.add_argument("--device", default="all", help="all, auto, cpu или номера через запятую")
     pr = sub.add_parser("predict", help="распознать картинку")
     pr.add_argument("model")
     pr.add_argument("image")
@@ -187,6 +225,32 @@ def _menu_train(parser, dataset, extra=()):
                                  "--epochs", str(epochs), "--device", device, *extra]))
 
 
+def _menu_dataset():
+    a = _ask("Данные: 1 — MNIST (цифры), 2 — Fashion-MNIST (одежда), 3 — своя папка", 1)
+    if a == "2":
+        return ["--dataset", "fashion"]
+    if a == "3":
+        return ["--dataset", _ask("Путь к папке (внутри по подпапке на класс)"),
+                "--size", str(_ask_int("Размер картинок", 32))]
+    return ["--dataset", "mnist"]
+
+
+def _menu_server(parser):
+    ds = _menu_dataset()
+    arch = "cnn" if _ask("Модель: 1 — простая (MLP), 2 — свёрточная (CNN)", 2) != "1" else "mlp"
+    epochs = _ask_int("Сколько эпох", 5)
+    workers = _ask_int("Сколько рабочих компьютеров дождаться", 1)
+    key = _ask("Пароль для подключения (Enter — без пароля)", "")
+    cmd_server(parser.parse_args(["server", *ds, "--model", arch, "--epochs", str(epochs),
+                                  "--workers", str(workers), "--key", key]))
+
+
+def _menu_worker(parser):
+    ip = _ask("IP-адрес главного компьютера (его показывает сервер)")
+    key = _ask("Пароль (Enter — без пароля)", "")
+    cmd_worker(parser.parse_args(["worker", "--server", ip, "--key", key]))
+
+
 def menu(parser):
     actions = {
         "1": ("Показать устройства", lambda: cmd_devices(None)),
@@ -201,6 +265,8 @@ def menu(parser):
         "7": ("Распознать картинку", lambda: cmd_predict(parser.parse_args([
             "predict", _ask("Файл модели", str(MODELS_DIR / "mnist_cnn.npz")),
             _ask("Файл картинки")]))),
+        "8": ("Обучение по сети: этот компьютер ГЛАВНЫЙ", lambda: _menu_server(parser)),
+        "9": ("Обучение по сети: этот компьютер РАБОЧИЙ", lambda: _menu_worker(parser)),
     }
     while True:
         print("\n=== OldGPU Trainer: обучение ИИ на старых видеокартах ===")
@@ -226,13 +292,20 @@ def menu(parser):
 
 
 def main():
+    # Не падать на консолях, которые не умеют выводить какие-то символы.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     parser = build_parser()
     args = parser.parse_args()
     if args.cmd is None:
         menu(parser)
         return
     {"devices": cmd_devices, "selftest": cmd_selftest, "bench": cmd_bench,
-     "train": cmd_train, "predict": cmd_predict}[args.cmd](args)
+     "train": cmd_train, "predict": cmd_predict, "server": cmd_server,
+     "worker": cmd_worker}[args.cmd](args)
 
 
 if __name__ == "__main__":

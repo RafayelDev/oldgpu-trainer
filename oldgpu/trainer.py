@@ -110,18 +110,90 @@ def split_counts(n, speeds):
     return counts + base
 
 
-def _push(master, worker):
-    for pm, pw in zip(master.params(), worker.params):
-        worker.be.set_(pw.value, pm.value)
+def update_speed(obj, n, seconds):
+    """Скользящее среднее скорости (примеров в секунду)."""
+    sp = n / max(seconds, 1e-6)
+    obj.speed = 0.8 * obj.speed + 0.2 * sp if obj.measured else sp
+    obj.measured = True
 
 
-def _reduce(master, workers):
-    for i, pm in enumerate(master.params()):
-        for w in workers:
-            pm.grad += w.be.to_host(w.params[i].grad)
+def short_name(be_name):
+    return be_name.replace(" (OpenCL)", "")
 
 
-def _progress(ep, epochs, seen, n, loss, acc, speed, width=24):
+class LocalGroup:
+    """Все выбранные устройства этого компьютера.
+
+    Получает веса, считает градиенты по своей части данных
+    и возвращает их суммой в оперативной памяти. Используется
+    при обучении на нескольких картах и при обучении по сети.
+    """
+
+    def __init__(self, backends, cfg, seed, micro):
+        self.workers = [Worker(be, cfg, seed, micro) for be in backends]
+        self.pool = (ThreadPoolExecutor(max_workers=len(self.workers))
+                     if len(self.workers) > 1 else None)
+        self.name = ", ".join(short_name(w.be.name) for w in self.workers)
+
+    def set_weights(self, arrays):
+        for w in self.workers:
+            for p, a in zip(w.params, arrays):
+                w.be.set_(p.value, a)
+
+    def compute(self, X, y, scale):
+        """Возвращает (сумма потерь, верных ответов, градиенты, секунды)."""
+        t0 = time.perf_counter()
+        loss, correct = 0.0, 0
+        if self.pool is None:
+            w = self.workers[0]
+            l, c, dt = w.timed_run(X, y, scale)
+            update_speed(w, len(X), dt)
+            loss, correct = l, c
+        else:
+            counts = split_counts(len(X), [w.speed for w in self.workers])
+            jobs, off = [], 0
+            for w, c in zip(self.workers, counts):
+                if c:
+                    jobs.append((w, c, self.pool.submit(
+                        w.timed_run, X[off:off + c], y[off:off + c], scale)))
+                off += c
+            for w, c, fut in jobs:
+                l, cc, dt = fut.result()
+                loss += l
+                correct += cc
+                update_speed(w, c, dt)
+        grads = None
+        for w in self.workers:
+            host = [np.array(w.be.to_host(p.grad), np.float32) for p in w.params]
+            if grads is None:
+                grads = host
+            else:
+                for g, h in zip(grads, host):
+                    g += h
+            w.zero_grad()
+        return loss, correct, grads, time.perf_counter() - t0
+
+    def evaluate(self, X, y):
+        return max(self.workers, key=lambda w: w.speed).evaluate(X, y)
+
+    def messages(self):
+        out = []
+        for w in self.workers:
+            out.extend(w.messages)
+            w.messages.clear()
+        return out
+
+    def share_line(self):
+        total = sum(w.speed for w in self.workers)
+        return ", ".join(f"{short_name(w.be.name)} {100 * w.speed / total:.0f}%"
+                         for w in self.workers)
+
+    def close(self):
+        if self.pool:
+            self.pool.shutdown()
+
+
+def progress_line(ep, epochs, seen, n, loss, acc, speed, width=24):
     done = int(width * seen / n)
     bar = "#" * done + "." * (width - done)
     return (f"\rЭпоха {ep}/{epochs} [{bar}] {100 * seen / n:5.1f}% | "
@@ -136,23 +208,20 @@ def train(cfg, data, backends, epochs=5, batch=64, micro=None, opt_name="adam",
     batch = max(1, min(batch, n))
     micro = max(1, min(micro or batch, batch))
 
-    workers = [Worker(be, cfg, seed, micro) for be in backends]
-    multi = len(workers) > 1
+    multi = len(backends) > 1
     if multi:
+        group = LocalGroup(backends, cfg, seed, micro)
         master_be = NumpyBackend()
         master = build_model(cfg, master_be, seed)
-        for w in workers:
-            _push(master, w)
-        pool = ThreadPoolExecutor(max_workers=len(workers))
     else:
-        master_be, master = workers[0].be, workers[0].model
-        pool = None
+        single = Worker(backends[0], cfg, seed, micro)
+        master_be, master = single.be, single.model
     opt = make_optimizer(opt_name, master_be, master.params(), lr)
 
     nparams = f"{master.num_params():,}".replace(",", " ")
     log(f"Модель: {cfg['arch'].upper()}, параметров: {nparams}")
     log(f"Данные: {n} для обучения, {len(Xte)} для проверки, классов: {cfg['classes']}")
-    log("Устройства: " + ", ".join(w.be.name for w in workers))
+    log("Устройства: " + ", ".join(be.name for be in backends))
     log(f"Батч: {batch}, микро-батч: {micro}, оптимизатор: {opt_name}")
     if multi:
         log("Режим: несколько устройств, батч делится по скорости карт.")
@@ -170,56 +239,40 @@ def train(cfg, data, backends, epochs=5, batch=64, micro=None, opt_name="adam",
                 Xc, yc = Xtr[idx], ytr[idx]
                 scale = 1.0 / len(idx)
                 if multi:
-                    counts = split_counts(len(idx), [w.speed for w in workers])
-                    jobs, off = [], 0
-                    for w, c in zip(workers, counts):
-                        if c:
-                            jobs.append((w, c, pool.submit(
-                                w.timed_run, Xc[off:off + c], yc[off:off + c], scale)))
-                        off += c
-                    for w, c, fut in jobs:
-                        l, cc, dt = fut.result()
-                        tot_loss += l
-                        tot_correct += cc
-                        sp = c / max(dt, 1e-6)
-                        w.speed = 0.8 * w.speed + 0.2 * sp if w.measured else sp
-                        w.measured = True
-                    _reduce(master, workers)
-                    opt.step()
-                    opt.zero_grad()
-                    for w in workers:
-                        w.zero_grad()
-                        _push(master, w)
+                    group.set_weights([p.value for p in master.params()])
+                    l, cc, grads, _ = group.compute(Xc, yc, scale)
+                    for p, g in zip(master.params(), grads):
+                        p.grad[...] = g
+                    msgs = group.messages()
                 else:
-                    l, cc = workers[0].run(Xc, yc, scale)
-                    tot_loss += l
-                    tot_correct += cc
-                    opt.step()
-                    opt.zero_grad()
-
+                    l, cc = single.run(Xc, yc, scale)
+                    msgs = single.messages[:]
+                    single.messages.clear()
+                opt.step()
+                opt.zero_grad()
+                tot_loss += l
+                tot_correct += cc
                 seen += len(idx)
-                for w in workers:
-                    for m in w.messages:
-                        log("\n" + m)
-                    w.messages.clear()
+                for m in msgs:
+                    log("\n" + m)
                 now = time.time()
                 if now - last_print > 0.25 or seen == n:
                     last_print = now
-                    print(_progress(ep, epochs, seen, n, tot_loss / seen,
-                                    tot_correct / seen, seen / max(now - t0, 1e-6)),
+                    print(progress_line(ep, epochs, seen, n, tot_loss / seen,
+                                        tot_correct / seen, seen / max(now - t0, 1e-6)),
                           end="", flush=True)
             print()
             train_time = time.time() - t0
-            best = max(workers, key=lambda w: w.speed)
-            test_loss, test_acc = best.evaluate(Xte, yte)
+            if multi:
+                group.set_weights([p.value for p in master.params()])
+                test_loss, test_acc = group.evaluate(Xte, yte)
+            else:
+                test_loss, test_acc = single.evaluate(Xte, yte)
             line = (f"  итог эпохи {ep}: потери {tot_loss / n:.4f}, "
                     f"точность на обучении {100 * tot_correct / n:.1f}%, "
                     f"на проверке {100 * test_acc:.1f}%, время {train_time:.1f} с")
             if multi:
-                total = sum(w.speed for w in workers)
-                line += "\n  доля работы: " + ", ".join(
-                    f"{w.be.name.replace(' (OpenCL)', '')} {100 * w.speed / total:.0f}%"
-                    for w in workers)
+                line += "\n  доля работы: " + group.share_line()
             log(line)
             history.append({"epoch": ep, "loss": tot_loss / n,
                             "train_acc": tot_correct / n, "test_acc": test_acc})
@@ -229,6 +282,6 @@ def train(cfg, data, backends, epochs=5, batch=64, micro=None, opt_name="adam",
         if out_path:
             log(f"Модель сохранена: {out_path}")
     finally:
-        if pool:
-            pool.shutdown()
+        if multi:
+            group.close()
     return history
